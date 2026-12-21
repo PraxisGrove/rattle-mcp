@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-mcp`: Sans-I/O JSON-RPC 2.0 and Model Context Protocol (MCP) message codec,
+//! streaming framer (`Content-Length` & `NDJSON`), and tool/resource capability router.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_json::{JsonNumber, JsonObject, JsonValue, parse, to_string};
+use std::string::String;
+use std::vec::Vec;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+pub const JSONRPC_PARSE_ERROR: i64 = -32700;
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RpcId {
+    Num(i64),
+    Str(String),
+    Null,
+}
+
+impl RpcId {
+    pub fn from_json(v: &JsonValue) -> Option<RpcId> {
+        match v {
+            JsonValue::Null => Some(RpcId::Null),
+            JsonValue::String(s) => Some(RpcId::Str(s.clone())),
+            JsonValue::Number(n) => n.as_i64().map(RpcId::Num),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            RpcId::Num(n) => {
+                if *n >= 0 {
+                    JsonValue::Number(JsonNumber::PosInt(*n as u64))
+                } else {
+                    JsonValue::Number(JsonNumber::NegInt(*n))
+                }
+            }
+            RpcId::Str(s) => JsonValue::String(s.clone()),
+            RpcId::Null => JsonValue::Null,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Option<JsonValue>,
+}
+
+impl JsonRpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> JsonRpcError {
+        JsonRpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.insert(
+            "code",
+            if self.code >= 0 {
+                JsonValue::Number(JsonNumber::PosInt(self.code as u64))
+            } else {
+                JsonValue::Number(JsonNumber::NegInt(self.code))
+            },
+        );
+        o.insert("message", JsonValue::String(self.message.clone()));
+        if let Some(ref d) = self.data {
+            o.insert("data", d.clone());
+        }
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonRpcRequest {
+    /// `None` indicates a JSON-RPC 2.0 notification (no response is emitted).
+    pub id: Option<RpcId>,
+    pub method: String,
+    pub params: Option<JsonValue>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsonRpcResponse {
+    pub id: RpcId,
+    pub result: Result<JsonValue, JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: RpcId, result: JsonValue) -> JsonRpcResponse {
+        JsonRpcResponse {
+            id,
+            result: Ok(result),
+        }
+    }
+
+    pub fn err(id: RpcId, code: i64, message: impl Into<String>) -> JsonRpcResponse {
+        JsonRpcResponse {
+            id,
+            result: Err(JsonRpcError::new(code, message)),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.insert("jsonrpc", JsonValue::String(String::from("2.0")));
+        o.insert("id", self.id.to_json());
+        match &self.result {
+            Ok(val) => o.insert("result", val.clone()),
+            Err(err) => o.insert("error", err.to_json()),
+        }
+        JsonValue::Object(o)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        to_string(&self.to_json())
+    }
+}
+
+fn parse_single_request(val: &JsonValue) -> Result<JsonRpcRequest, JsonRpcResponse> {
+    let Some(obj) = val.as_object() else {
+        return Err(JsonRpcResponse::err(
+            RpcId::Null,
+            JSONRPC_INVALID_REQUEST,
+            "request must be a JSON object",
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => None,
+        Some(raw_id) => match RpcId::from_json(raw_id) {
+            Some(parsed_id) => Some(parsed_id),
+            None => {
+                return Err(JsonRpcResponse::err(
+                    RpcId::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "invalid JSON-RPC id type",
+                ));
+            }
+        },
+    };
+    let err_id = id.clone().unwrap_or(RpcId::Null);
+
+    if obj.get_str("jsonrpc") != Some("2.0") {
+        return Err(JsonRpcResponse::err(
+            err_id,
+            JSONRPC_INVALID_REQUEST,
+            "jsonrpc version must be '2.0'",
+        ));
+    }
+
+    let Some(method) = obj.get_str("method") else {
+        return Err(JsonRpcResponse::err(
+            err_id,
+            JSONRPC_INVALID_REQUEST,
+            "missing string 'method'",
+        ));
+    };
+
+    let params = match obj.get("params") {
+        None => None,
+        Some(p) if p.as_object().is_some() || p.as_array().is_some() => Some(p.clone()),
+        Some(_) => {
+            return Err(JsonRpcResponse::err(
+                err_id,
+                JSONRPC_INVALID_REQUEST,
+                "params must be object or array",
+            ));
+        }
+    };
+
+    Ok(JsonRpcRequest {
+        id,
+        method: String::from(method),
+        params,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MCP Server Catalog & Capability Router
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: JsonValue,
+}
+
+impl McpToolDef {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: JsonValue,
+    ) -> McpToolDef {
+        McpToolDef {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.insert("name", JsonValue::String(self.name.clone()));
+        o.insert("description", JsonValue::String(self.description.clone()));
+        o.insert("inputSchema", self.input_schema.clone());
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpResourceDef {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
+impl McpResourceDef {
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.insert("uri", JsonValue::String(self.uri.clone()));
+        o.insert("name", JsonValue::String(self.name.clone()));
+        o.insert("description", JsonValue::String(self.description.clone()));
+        o.insert("mimeType", JsonValue::String(self.mime_type.clone()));
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpToolCallResult {
+    pub text_blocks: Vec<String>,
+    pub is_error: bool,
+}
+
+impl McpToolCallResult {
+    pub fn text(msg: impl Into<String>) -> McpToolCallResult {
+        McpToolCallResult {
+            text_blocks: vec![msg.into()],
+            is_error: false,
+        }
+    }
+
+    pub fn error_text(msg: impl Into<String>) -> McpToolCallResult {
+        McpToolCallResult {
+            text_blocks: vec![msg.into()],
+            is_error: true,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut items = Vec::with_capacity(self.text_blocks.len());
+        for t in &self.text_blocks {
+            let mut item = JsonObject::new();
+            item.insert("type", JsonValue::String(String::from("text")));
+            item.insert("text", JsonValue::String(t.clone()));
+            items.push(JsonValue::Object(item));
+        }
+        let mut o = JsonObject::new();
+        o.insert("content", JsonValue::Array(items));
+        o.insert("isError", JsonValue::Bool(self.is_error));
+        JsonValue::Object(o)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct McpServerCatalog {
+    pub server_name: String,
+    pub server_version: String,
+    pub instructions: Option<String>,
+    pub tools: Vec<McpToolDef>,
+    pub resources: Vec<McpResourceDef>,
+}
+
+impl McpServerCatalog {
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> McpServerCatalog {
+        McpServerCatalog {
+            server_name: name.into(),
+            server_version: version.into(),
+            instructions: None,
+            tools: Vec::new(),
+            resources: Vec::new(),
+        }
+    }
+
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> McpServerCatalog {
+        self.instructions = Some(instructions.into());
+        self
+    }
+
+    pub fn add_tool(&mut self, tool: McpToolDef) {
+        self.tools.push(tool);
+    }
+
+    pub fn add_resource(&mut self, res: McpResourceDef) {
+        self.resources.push(res);
+    }
+
+    /// Processes a raw JSON-RPC 2.0 / MCP HTTP or framed payload (single object or batch array).
+    /// Returns `Some(serialized_json)` when a response should be sent, or `None` for pure notifications.
+    pub fn handle_payload<F, R>(
+        &self,
+        raw_json: &str,
+        mut on_tool_call: F,
+        mut on_resource_read: R,
+    ) -> Option<String>
+    where
+        F: FnMut(&str, &JsonValue) -> Result<McpToolCallResult, JsonRpcError>,
+        R: FnMut(&str) -> Result<(String, String), JsonRpcError>,
+    {
+        let parsed = match parse(raw_json) {
+            Ok(v) => v,
+            Err(_) => {
+                return Some(
+                    JsonRpcResponse::err(
+                        RpcId::Null,
+                        JSONRPC_PARSE_ERROR,
+                        "malformed JSON payload",
+                    )
+                    .to_json_string(),
+                );
+            }
+        };
+
+        if let Some(arr) = parsed.as_array() {
+            if arr.is_empty() {
+                return Some(
+                    JsonRpcResponse::err(
+                        RpcId::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        "empty JSON-RPC batch",
+                    )
+                    .to_json_string(),
+                );
+            }
+            let mut responses = Vec::new();
+            for item in arr {
+                match parse_single_request(item) {
+                    Ok(req) => {
+                        if let Some(resp) =
+                            self.dispatch_one(&req, &mut on_tool_call, &mut on_resource_read)
+                        {
+                            responses.push(resp.to_json());
+                        }
+                    }
+                    Err(err_resp) => responses.push(err_resp.to_json()),
+                }
+            }
+            if responses.is_empty() {
+                None
+            } else {
+                Some(to_string(&JsonValue::Array(responses)))
+            }
+        } else {
+            match parse_single_request(&parsed) {
+                Ok(req) => self
+                    .dispatch_one(&req, &mut on_tool_call, &mut on_resource_read)
+                    .map(|r| r.to_json_string()),
+                Err(err_resp) => Some(err_resp.to_json_string()),
+            }
+        }
+    }
+
+    fn dispatch_one<F, R>(
+        &self,
+        req: &JsonRpcRequest,
+        on_tool_call: &mut F,
+        on_resource_read: &mut R,
+    ) -> Option<JsonRpcResponse>
+    where
+        F: FnMut(&str, &JsonValue) -> Result<McpToolCallResult, JsonRpcError>,
+        R: FnMut(&str) -> Result<(String, String), JsonRpcError>,
+    {
+        // Notifications never produce JSON-RPC responses
+        let id = req.id.clone()?;
+
+        match req.method.as_str() {
+            "initialize" => {
+                let mut caps = JsonObject::new();
+                if !self.tools.is_empty() {
+                    caps.insert("tools", JsonValue::Object(JsonObject::new()));
+                }
+                if !self.resources.is_empty() {
+                    caps.insert("resources", JsonValue::Object(JsonObject::new()));
+                }
+                let mut srv_info = JsonObject::new();
+                srv_info.insert("name", JsonValue::String(self.server_name.clone()));
+                srv_info.insert("version", JsonValue::String(self.server_version.clone()));
+
+                let mut res = JsonObject::new();
+                res.insert(
+                    "protocolVersion",
+                    JsonValue::String(String::from(MCP_PROTOCOL_VERSION)),
+                );
+                res.insert("capabilities", JsonValue::Object(caps));
+                res.insert("serverInfo", JsonValue::Object(srv_info));
+                if let Some(ref inst) = self.instructions {
+                    res.insert("instructions", JsonValue::String(inst.clone()));
+                }
+                Some(JsonRpcResponse::ok(id, JsonValue::Object(res)))
+            }
+            "ping" => Some(JsonRpcResponse::ok(id, JsonValue::Object(JsonObject::new()))),
+            "tools/list" => {
+                let list: Vec<JsonValue> = self.tools.iter().map(McpToolDef::to_json).collect();
+                let mut res = JsonObject::new();
+                res.insert("tools", JsonValue::Array(list));
+                Some(JsonRpcResponse::ok(id, JsonValue::Object(res)))
+            }
+            "tools/call" => {
+                let Some(params_obj) = req.params.as_ref().and_then(|p| p.as_object()) else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "tools/call requires object params",
+                    ));
+                };
+                let Some(tool_name) = params_obj.get_str("name") else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "missing tool 'name'",
+                    ));
+                };
+                if !self.tools.iter().any(|t| t.name == tool_name) {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        JSONRPC_METHOD_NOT_FOUND,
+                        format!("unknown MCP tool '{}'", tool_name),
+                    ));
+                }
+                let empty_args = JsonValue::Object(JsonObject::new());
+                let args = params_obj.get("arguments").unwrap_or(&empty_args);
+                match on_tool_call(tool_name, args) {
+                    Ok(call_res) => Some(JsonRpcResponse::ok(id, call_res.to_json())),
+                    Err(rpc_err) => Some(JsonRpcResponse {
+                        id,
+                        result: Err(rpc_err),
+                    }),
+                }
+            }
+            "resources/list" => {
+                let list: Vec<JsonValue> = self
+                    .resources
+                    .iter()
+                    .map(McpResourceDef::to_json)
+                    .collect();
+                let mut res = JsonObject::new();
+                res.insert("resources", JsonValue::Array(list));
+                Some(JsonRpcResponse::ok(id, JsonValue::Object(res)))
+            }
+            "resources/read" => {
+                let Some(uri) = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.as_object())
+                    .and_then(|o| o.get_str("uri"))
+                else {
+                    return Some(JsonRpcResponse::err(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "missing resource 'uri'",
+                    ));
+                };
+                match on_resource_read(uri) {
+                    Ok((mime, text)) => {
+                        let mut item = JsonObject::new();
+                        item.insert("uri", JsonValue::String(String::from(uri)));
+                        item.insert("mimeType", JsonValue::String(mime));
+                        item.insert("text", JsonValue::String(text));
+                        let mut res = JsonObject::new();
+                        res.insert("contents", JsonValue::Array(vec![JsonValue::Object(item)]));
+                        Some(JsonRpcResponse::ok(id, JsonValue::Object(res)))
+                    }
+                    Err(rpc_err) => Some(JsonRpcResponse {
+                        id,
+                        result: Err(rpc_err),
+                    }),
+                }
+            }
+            "prompts/list" => {
+                let mut res = JsonObject::new();
+                res.insert("prompts", JsonValue::Array(Vec::new()));
+                Some(JsonRpcResponse::ok(id, JsonValue::Object(res)))
+            }
+            other => Some(JsonRpcResponse::err(
+                id,
+                JSONRPC_METHOD_NOT_FOUND,
+                format!("method not found: {}", other),
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dual Streaming Framer (`Content-Length: N\r\n\r\n` & `NDJSON`)
+// ---------------------------------------------------------------------------
+
+pub struct McpFramer {
+    buf: Vec<u8>,
+}
+
+impl McpFramer {
+    pub fn new() -> McpFramer {
+        McpFramer { buf: Vec::new() }
+    }
+
+    pub fn encode_content_length_frame(json: &str) -> Vec<u8> {
+        let hdr = format!("Content-Length: {}\r\n\r\n", json.len());
+        let mut out = Vec::with_capacity(hdr.len() + json.len());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(json.as_bytes());
+        out
+    }
+
+    pub fn encode_ndjson_frame(json: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(json.len() + 1);
+        out.extend_from_slice(json.as_bytes());
+        out.push(b'\n');
+        out
+    }
+
+    /// Appends incoming bytes and drains any complete JSON-RPC message strings.
+    pub fn feed_bytes(&mut self, incoming: &[u8]) -> Result<Vec<String>, &'static str> {
+        self.buf.extend_from_slice(incoming);
+        let mut messages = Vec::new();
+
+        loop {
+            // Trim leading ASCII whitespace except when checking Content-Length
+            let leading_ws = self
+                .buf
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n')
+                .count();
+            if leading_ws > 0 {
+                self.buf.drain(..leading_ws);
+            }
+            if self.buf.is_empty() {
+                break;
+            }
+
+            if self.buf.starts_with(b"Content-Length:") || self.buf.starts_with(b"content-length:")
+            {
+                let Some(hdr_end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    break;
+                };
+                let hdr_str = core::str::from_utf8(&self.buf[..hdr_end])
+                    .map_err(|_| "invalid_header_utf8")?;
+                let mut content_len: Option<usize> = None;
+                for line in hdr_str.split("\r\n") {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = Some(
+                                v.trim()
+                                    .parse::<usize>()
+                                    .map_err(|_| "invalid_content_length")?,
+                            );
+                        }
+                    }
+                }
+                let need = content_len.ok_or("missing_content_length")?;
+                let body_start = hdr_end + 4;
+                if self.buf.len() < body_start + need {
+                    break;
+                }
+                let msg = String::from_utf8(self.buf[body_start..body_start + need].to_vec())
+                    .map_err(|_| "invalid_payload_utf8")?;
+                self.buf.drain(..body_start + need);
+                messages.push(msg);
+            } else {
+                // NDJSON mode: read until '\n'
+                let Some(nl_pos) = self.buf.iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let raw_line = &self.buf[..nl_pos];
+                let trimmed = if raw_line.last() == Some(&b'\r') {
+                    &raw_line[..raw_line.len() - 1]
+                } else {
+                    raw_line
+                };
+                let msg = String::from_utf8(trimmed.to_vec()).map_err(|_| "invalid_ndjson_utf8")?;
+                self.buf.drain(..=nl_pos);
+                if !msg.trim().is_empty() {
+                    messages.push(msg);
+                }
+            }
+        }
+
+        Ok(messages)
+    }
+}
+
+impl Default for McpFramer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        JsonRpcError, McpFramer, McpServerCatalog, McpToolCallResult, McpToolDef,
+    };
+    use rattle_json::{JsonObject, JsonValue, parse};
+
+    #[test]
+    fn mcp_initialize_notifications_tools_list_and_tools_call_roundtrip() {
+        let mut catalog = McpServerCatalog::new("rattle-mcp-demo", "0.1.0")
+            .with_instructions("Demo MCP catalog");
+        let mut schema = JsonObject::new();
+        schema.insert("type", JsonValue::String(std::string::String::from("object")));
+        catalog.add_tool(McpToolDef::new(
+            "add_numbers",
+            "Sums two integers a and b",
+            JsonValue::Object(schema),
+        ));
+
+        let run = |payload: &str| -> Option<std::string::String> {
+            catalog.handle_payload(
+                payload,
+                |name, args| {
+                    assert_eq!(name, "add_numbers");
+                    let a = args.get("a").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let b = args.get("b").and_then(|v| v.as_i64()).unwrap_or(0);
+                    Ok(McpToolCallResult::text((a + b).to_string()))
+                },
+                |_uri| Err(JsonRpcError::new(-32002, "no resources")),
+            )
+        };
+
+        // 1. initialize
+        let init_resp = run(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+        let init_doc = parse(&init_resp).unwrap();
+        assert_eq!(
+            init_doc.pointer(&["result", "protocolVersion"]).unwrap().as_str(),
+            Some("2025-03-26")
+        );
+
+        // 2. notifications/initialized -> None (no response)
+        assert!(run(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+        // 3. tools/call
+        let call_resp = run(
+            r#"{"jsonrpc":"2.0","id":"req-2","method":"tools/call","params":{"name":"add_numbers","arguments":{"a":19,"b":23}}}"#,
+        )
+        .unwrap();
+        let call_doc = parse(&call_resp).unwrap();
+        assert_eq!(
+            call_doc
+                .pointer(&["result", "content"])
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|item| item.get("text"))
+                .and_then(|v| v.as_str()),
+            Some("42")
+        );
+    }
+
+    #[test]
+    fn mcp_framer_decodes_both_content_length_and_ndjson_streams() {
+        let mut framer = McpFramer::new();
+        let f1 = McpFramer::encode_content_length_frame(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        let f2 = McpFramer::encode_ndjson_frame(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let mut combined = f1;
+        combined.extend_from_slice(&f2);
+
+        let first = framer.feed_bytes(&combined[..15]).unwrap();
+        assert!(first.is_empty());
+        let rest = framer.feed_bytes(&combined[15..]).unwrap();
+        assert_eq!(rest.len(), 2);
+        assert!(rest[0].contains("\"ping\""));
+        assert!(rest[1].contains("\"tools/list\""));
+    }
+}

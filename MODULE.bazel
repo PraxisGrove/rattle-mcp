@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-mcp: Sans-I/O JSON-RPC 2.0 and Model Context Protocol (MCP) codec, framer, and server router."""
+
+module(
+    name = "rattle_mcp",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_json", version = "0.1.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_json",
+    commit = "75f894ff7f341bde51012f801399974cc20c62e7",
+    remote = "https://github.com/PraxisGrove/rattle-json.git",
+)
