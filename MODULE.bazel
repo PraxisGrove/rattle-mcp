@@ -17,6 +17,6 @@ local_path_override(
 
 git_override(
     module_name = "rattle_json",
-    commit = "75f894ff7f341bde51012f801399974cc20c62e7",
+    commit = "3ffe9abe8a873c7fc91ae32c762e2fafde549677",
     remote = "https://github.com/PraxisGrove/rattle-json.git",
 )
